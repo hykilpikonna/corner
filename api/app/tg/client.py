@@ -3951,6 +3951,12 @@ class TelegramService:
         poll_id = str(getattr(tg_poll, "id", "") or "")
         if not poll_id:
             return
+        # UpdateMessagePollVote emits per-user selections with voter_count=0; never wipe stored totals
+        if (
+            getattr(tg_poll, "voter", None) is not None
+            and getattr(tg_poll, "total_voter_count", None) is None
+        ):
+            return
 
         async with self.session_factory() as session:
             poll = await session.get(Poll, poll_id)
@@ -3960,10 +3966,14 @@ class TelegramService:
             post_id = poll.post_id
             poll.is_closed = bool(getattr(tg_poll, "is_closed", poll.is_closed))
             tg_options = getattr(tg_poll, "options", None) or []
-            for idx, opt in enumerate(tg_options):
-                opt_row = await session.get(PollOption, (poll.id, idx))
-                if opt_row is not None:
-                    opt_row.tg_voter_count = int(getattr(opt, "voter_count", 0) or 0)
+            total_reported = getattr(tg_poll, "total_voter_count", None)
+            incoming_counts = [int(getattr(opt, "voter_count", 0) or 0) for opt in tg_options]
+            # Preserve existing option counts if Telegram sent redacted `min` results (total > 0, options = 0)
+            if not (total_reported and sum(incoming_counts) == 0):
+                for idx, opt in enumerate(tg_options):
+                    opt_row = await session.get(PollOption, (poll.id, idx))
+                    if opt_row is not None:
+                        opt_row.tg_voter_count = int(getattr(opt, "voter_count", 0) or 0)
             await session.commit()
             session.expire_all()
 

@@ -2415,3 +2415,276 @@ async def test_web_page_link_preview_extraction_and_disabled_guard(
         await service.stop()
 
 
+@pytest.mark.asyncio
+async def test_reconcile_unvoted_poll_public_preview_fallback(
+    tg_settings: Settings,
+    db_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """When MTProto hides poll counts ([0, 0]) because user_client has not voted,
+    PeriodicReconciler reconstructs exact option counts from t.me/s/ HTML, emits
+    poll.updated SSE, and compute_merged_poll adds web_poll_votes on top."""
+    import httpx
+    from sqlalchemy.orm import selectinload
+
+    from app.db.models import Poll, PollOption, WebPollVote
+    from app.db.repo import compute_merged_poll
+
+    bus = SSEBus()
+    sub_id, sse_q, _ = bus.subscribe()
+    _drain_bus(sse_q)
+
+    client = FakeTgClient(bot_id=999000)
+    reconcile_client = FakeTgClient(bot_id=888000, bot_username="reader_user")
+    service = TelegramService(
+        settings=tg_settings,
+        session_factory=db_factory,
+        client=client,
+        sse_publish=bus.publish,
+    )
+
+    try:
+        async with db_factory() as session:
+            channel = await ensure_channel(
+                session,
+                tg_chat_id=tg_settings.TG_CHANNEL_ID,
+                tg_discussion_chat_id=tg_settings.TG_DISCUSSION_CHAT_ID,
+                username="azanyanko",
+                status="active",
+            )
+            post = await upsert_post(
+                session,
+                channel=channel,
+                tg_msg_id=47,
+                tg_all_msg_ids=[47],
+                date=datetime(2026, 11, 25, 10, 0, tzinfo=UTC),
+                text_html="Poll #47",
+                poll={
+                    "id": "6082566803815400530",
+                    "question": "猫猫还是不猫猫？",
+                    "options": [
+                        {"text": "猫猫！✨", "data": "0", "voter_count": 0},
+                        {"text": "不猫猫！🫣", "data": "1", "voter_count": 0},
+                    ],
+                    "is_closed": False,
+                    "is_anonymous": True,
+                    "allow_multiple_answers": True,
+                },
+            )
+            session.add_all(
+                [
+                    WebPollVote(poll_id="6082566803815400530", option_idx=0, actor_key="web:u1"),
+                    WebPollVote(poll_id="6082566803815400530", option_idx=1, actor_key="web:u2"),
+                ]
+            )
+            await session.commit()
+            post_id = post.id
+
+        reconcile_client.chat_map[tg_settings.TG_CHANNEL_ID] = SimpleNamespace(
+            id=tg_settings.TG_CHANNEL_ID,
+            title="Test Channel",
+            is_banned=False,
+            is_restricted=False,
+            is_deactivated=False,
+        )
+        reconcile_client.messages_by_chat[tg_settings.TG_CHANNEL_ID] = {
+            47: SimpleNamespace(
+                id=47,
+                date=datetime(2026, 11, 25, 10, 0, tzinfo=UTC),
+                edit_date=None,
+                views=61,
+                text="Poll #47",
+                entities=[],
+                caption=None,
+                caption_entities=None,
+                photo=None,
+                media_group_id=None,
+                show_caption_above_media=False,
+                reactions=None,
+                poll=SimpleNamespace(
+                    id="6082566803815400530",
+                    question="猫猫还是不猫猫？",
+                    is_closed=False,
+                    is_anonymous=True,
+                    type=SimpleNamespace(name="REGULAR"),
+                    allows_multiple_answers=True,
+                    correct_option_id=None,
+                    explanation=None,
+                    total_voter_count=30,
+                    options=[
+                        SimpleNamespace(text="猫猫！✨", data=b"0", voter_count=0),
+                        SimpleNamespace(text="不猫猫！🫣", data=b"1", voter_count=0),
+                    ],
+                ),
+            )
+        }
+
+        tme_html = """
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message" data-post="azanyanko/47">
+            <div class="tgme_widget_message_poll">
+              <div class="tgme_widget_message_poll_question">猫猫还是不猫猫？</div>
+              <div class="tgme_widget_message_poll_options">
+                <div class="tgme_widget_message_poll_option">
+                  <div class="tgme_widget_message_poll_option_percent">60%</div>
+                  <div class="tgme_widget_message_poll_option_bar accent_bg" style="width:100%"></div>
+                </div>
+                <div class="tgme_widget_message_poll_option">
+                  <div class="tgme_widget_message_poll_option_percent">43%</div>
+                  <div class="tgme_widget_message_poll_option_bar accent_bg" style="width:72.2222%"></div>
+                </div>
+              </div>
+              <div class="tgme_widget_message_poll_votes">
+                <span class="tgme_widget_message_voters">30</span> voters
+              </div>
+            </div>
+          </div>
+        </div>
+        """
+
+        requested_urls: list[str] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            return httpx.Response(200, text=tme_html)
+
+        reconciler = PeriodicReconciler(
+            session_factory=db_factory,
+            settings=tg_settings,
+            client=reconcile_client,
+            telegram_service=service,
+            sse_publish=bus.publish,
+            poll_http_transport=httpx.MockTransport(_handler),
+        )
+        await reconciler.reconcile_once()
+
+        assert requested_urls == ["https://t.me/s/azanyanko?before=48"]
+
+        async with db_factory() as session:
+            opts = (
+                await session.execute(
+                    select(PollOption)
+                    .where(PollOption.poll_id == "6082566803815400530")
+                    .order_by(PollOption.option_idx.asc())
+                )
+            ).scalars().all()
+            assert [o.tg_voter_count for o in opts] == [18, 13]
+
+            poll_row = (
+                await session.execute(
+                    select(Poll)
+                    .options(selectinload(Poll.options), selectinload(Poll.web_votes))
+                    .where(Poll.id == "6082566803815400530")
+                )
+            ).scalar_one()
+            merged = compute_merged_poll(poll_row)
+            assert [o["tg_voter_count"] for o in merged["options"]] == [18, 13]
+            assert [o["web_voter_count"] for o in merged["options"]] == [1, 1]
+            assert [o["voter_count"] for o in merged["options"]] == [19, 14]
+            # Multiple-choice poll sums option counts across TG (31) + unique web voters (2)
+            assert merged["total_voter_count"] == 33
+
+        events = _drain_bus(sse_q)
+        assert any(
+            ev.event == "poll.updated"
+            and ev.data["post_id"] == post_id
+            and [o["tg_voter_count"] for o in ev.data["poll"]["options"]] == [18, 13]
+            and [o["voter_count"] for o in ev.data["poll"]["options"]] == [19, 14]
+            for ev in events
+        )
+    finally:
+        bus.unsubscribe(sub_id)
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_handle_poll_update_preserves_counts_on_redacted_or_vote_updates(
+    tg_settings: Settings,
+    db_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """UpdateMessagePollVote (voter set, total_voter_count=None) and redacted min updates
+    (total_voter_count>0 with option voter_count==0) must not wipe non-zero counts."""
+    from app.db.models import PollOption
+
+    bus = SSEBus()
+    sub_id, sse_q, _ = bus.subscribe()
+    _drain_bus(sse_q)
+    client = FakeTgClient(bot_id=999000)
+    service = TelegramService(
+        settings=tg_settings,
+        session_factory=db_factory,
+        client=client,
+        sse_publish=bus.publish,
+    )
+
+    try:
+        async with db_factory() as session:
+            ch = await ensure_channel(
+                session,
+                tg_chat_id=tg_settings.TG_CHANNEL_ID,
+                tg_discussion_chat_id=tg_settings.TG_DISCUSSION_CHAT_ID,
+                status="active",
+            )
+            await upsert_post(
+                session,
+                channel=ch,
+                tg_msg_id=502,
+                tg_all_msg_ids=[502],
+                date=datetime(2026, 11, 25, 11, 0, tzinfo=UTC),
+                text_html="Existing poll",
+                poll={
+                    "id": "poll_preserve_502",
+                    "question": "Keep counts?",
+                    "options": [
+                        {"text": "Yes", "voter_count": 18},
+                        {"text": "No", "voter_count": 13},
+                    ],
+                    "is_closed": False,
+                    "is_anonymous": True,
+                },
+            )
+            await session.commit()
+
+        # 1. UpdateMessagePollVote-like object -> ignored cleanly (no DB overwrite, no SSE)
+        await service.handle_poll_update(
+            SimpleNamespace(
+                id="poll_preserve_502",
+                voter=SimpleNamespace(id=12345),
+                total_voter_count=None,
+                options=[b"0"],
+            )
+        )
+        assert not any(ev.event == "poll.updated" for ev in _drain_bus(sse_q))
+
+        # 2. Redacted min poll update -> options kept at [18, 13]
+        await service.handle_poll_update(
+            SimpleNamespace(
+                id="poll_preserve_502",
+                is_closed=False,
+                total_voter_count=30,
+                options=[
+                    SimpleNamespace(voter_count=0),
+                    SimpleNamespace(voter_count=0),
+                ],
+            )
+        )
+
+        async with db_factory() as session:
+            opts = (
+                await session.execute(
+                    select(PollOption)
+                    .where(PollOption.poll_id == "poll_preserve_502")
+                    .order_by(PollOption.option_idx.asc())
+                )
+            ).scalars().all()
+            assert [o.tg_voter_count for o in opts] == [18, 13]
+
+        events = _drain_bus(sse_q)
+        poll_events = [ev for ev in events if ev.event == "poll.updated"]
+        assert poll_events
+        assert [o["voter_count"] for o in poll_events[-1].data["poll"]["options"]] == [18, 13]
+    finally:
+        bus.unsubscribe(sub_id)
+        await service.stop()
+
+
+

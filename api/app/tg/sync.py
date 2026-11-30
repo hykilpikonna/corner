@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
@@ -87,6 +89,139 @@ def _is_flood_wait(exc: Exception) -> float | None:
     return None
 
 
+_PUBLIC_VOTERS_RE = re.compile(
+    r'<span\s+class="tgme_widget_message_voters"[^>]*>\s*([^<]+?)\s*</span>',
+    re.IGNORECASE,
+)
+_PUBLIC_POLL_OPTION_RE = re.compile(
+    r'<div\s+class="tgme_widget_message_poll_option_percent"[^>]*>\s*(\d+)%\s*</div>.*?'
+    r'class="tgme_widget_message_poll_option_bar[^"]*"[^>]*style="width:\s*([0-9.]+)%"',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _parse_human_vote_count(raw: str) -> int | None:
+    cleaned = raw.strip().replace(",", "").replace(" ", "").upper()
+    if not cleaned:
+        return None
+    mult = 1.0
+    if cleaned.endswith("K"):
+        mult = 1000.0
+        cleaned = cleaned[:-1]
+    elif cleaned.endswith("M"):
+        mult = 1_000_000.0
+        cleaned = cleaned[:-1]
+    try:
+        return max(0, int(round(float(cleaned) * mult)))
+    except ValueError:
+        return None
+
+
+def _parse_public_poll_counts(
+    html_text: str,
+    *,
+    username: str,
+    tg_msg_id: int,
+    option_count: int,
+    allow_multiple_answers: bool,
+) -> list[int] | None:
+    """Reconstruct integer option voter counts from Telegram's public `t.me/s/` channel preview HTML."""
+    clean_user = username.lstrip("@").strip()
+    marker = f'data-post="{clean_user}/{tg_msg_id}"'
+    start = html_text.find(marker)
+    if start < 0:
+        return None
+    next_marker = html_text.find(f'data-post="{clean_user}/', start + len(marker))
+    block = html_text[start : next_marker if next_marker > start else len(html_text)]
+    if "tgme_widget_message_poll" not in block:
+        return None
+
+    voters_m = _PUBLIC_VOTERS_RE.search(block)
+    if not voters_m:
+        return None
+    total_voters = _parse_human_vote_count(voters_m.group(1))
+    if total_voters is None:
+        return None
+    if total_voters == 0:
+        return [0] * option_count
+
+    opt_matches = _PUBLIC_POLL_OPTION_RE.findall(block)
+    if len(opt_matches) != option_count or option_count <= 0:
+        return None
+
+    pcts = [int(p) for p, _ in opt_matches]
+    widths = [float(w) for _, w in opt_matches]
+    counts = [round(p * total_voters / 100.0) for p in pcts]
+
+    max_w_idx = max(range(option_count), key=lambda i: widths[i])
+    if widths[max_w_idx] > 0:
+        base_m = max(1, counts[max_w_idx])
+        best_score: tuple[float, int] | None = None
+        best_counts = counts
+        for cand_m in range(max(1, base_m - 2), base_m + 3):
+            cand = [round((w / widths[max_w_idx]) * cand_m) for w in widths]
+            pct_err = sum(abs(round(c * 100.0 / total_voters) - pcts[i]) for i, c in enumerate(cand))
+            width_err = sum(
+                abs((c * 100.0 / cand_m) - widths[i]) for i, c in enumerate(cand)
+            )
+            sum_pen = 0 if (allow_multiple_answers or sum(cand) == total_voters) else 10
+            score = (pct_err * 10 + width_err + sum_pen, abs(cand_m - base_m))
+            if best_score is None or score < best_score:
+                best_score = score
+                best_counts = cand
+        counts = best_counts
+
+    if not allow_multiple_answers and sum(counts) != total_voters:
+        diff = total_voters - sum(counts)
+        step = 1 if diff > 0 else -1
+        for i in sorted(
+            range(option_count),
+            key=lambda idx: abs((pcts[idx] * total_voters / 100.0) - counts[idx]),
+            reverse=True,
+        ):
+            if diff == 0:
+                break
+            if counts[i] + step >= 0:
+                counts[i] += step
+                diff -= step
+
+    return counts
+
+
+async def _fetch_public_poll_counts(
+    username: str,
+    tg_msg_id: int,
+    *,
+    option_count: int,
+    allow_multiple_answers: bool,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[int] | None:
+    clean_user = username.lstrip("@").strip()
+    if not clean_user:
+        return None
+    url = f"https://t.me/s/{clean_user}?before={int(tg_msg_id) + 1}"
+    try:
+        async with httpx.AsyncClient(
+            timeout=10.0,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0"},
+            transport=transport,
+        ) as client:
+            resp = await client.get(url)
+        if resp.status_code != 200:
+            return None
+        return _parse_public_poll_counts(
+            resp.text,
+            username=clean_user,
+            tg_msg_id=int(tg_msg_id),
+            option_count=option_count,
+            allow_multiple_answers=allow_multiple_answers,
+        )
+    except Exception:
+        logger.debug("Public poll count fetch failed for %s/%s", clean_user, tg_msg_id, exc_info=True)
+        return None
+
+
 class PeriodicReconciler:
     """15-minute overlap safety-net reconciler for Epoch 2 channel views, edits, reactions, polls, and deletions."""
 
@@ -102,6 +237,7 @@ class PeriodicReconciler:
         batch_size: int = 200,
         max_batches: int = 25,
         max_flood_wait_retry_seconds: float = 10.0,
+        poll_http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.settings = settings
@@ -112,6 +248,7 @@ class PeriodicReconciler:
         self.batch_size = max(1, int(batch_size))
         self.max_batches = max(1, int(max_batches))
         self.max_flood_wait_retry_seconds = max(0.0, float(max_flood_wait_retry_seconds))
+        self._poll_http_transport = poll_http_transport
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._lock = asyncio.Lock()
@@ -509,22 +646,41 @@ class PeriodicReconciler:
                         changed = True
 
                 # Reconcile poll state from whichever message in the group carries a poll
-                poll_dict = next(
-                    (pd for m in post_msgs if (pd := _extract_poll_dict(m)) is not None),
+                poll_msg = next(
+                    (m for m in post_msgs if getattr(m, "poll", None) is not None),
                     None,
                 )
+                poll_dict = _extract_poll_dict(poll_msg) if poll_msg is not None else None
                 if poll_dict is not None and existing_post.poll is not None:
                     poll_changed = False
                     if existing_post.poll.is_closed != bool(poll_dict["is_closed"]):
                         existing_post.poll.is_closed = bool(poll_dict["is_closed"])
                         poll_changed = True
-                    for opt in poll_dict.get("options") or []:
+                    mtproto_counts = [
+                        int(opt["tg_voter_count"]) for opt in (poll_dict.get("options") or [])
+                    ]
+                    if (
+                        sum(mtproto_counts) == 0
+                        and not bool(poll_dict["is_closed"])
+                        and channel.username
+                        and poll_msg is not None
+                    ):
+                        public_counts = await _fetch_public_poll_counts(
+                            channel.username,
+                            int(poll_msg.id),
+                            option_count=len(existing_post.poll.options),
+                            allow_multiple_answers=bool(existing_post.poll.allow_multiple_answers),
+                            transport=self._poll_http_transport,
+                        )
+                        if public_counts is not None and len(public_counts) == len(mtproto_counts):
+                            mtproto_counts = public_counts
+                    for opt, new_count in zip(
+                        poll_dict.get("options") or [], mtproto_counts, strict=False
+                    ):
                         opt_idx = int(opt["option_idx"])
                         opt_row = await session.get(PollOption, (existing_post.poll.id, opt_idx))
-                        if opt_row is not None and opt_row.tg_voter_count != int(
-                            opt["tg_voter_count"]
-                        ):
-                            opt_row.tg_voter_count = int(opt["tg_voter_count"])
+                        if opt_row is not None and opt_row.tg_voter_count != int(new_count):
+                            opt_row.tg_voter_count = int(new_count)
                             poll_changed = True
                     if poll_changed:
                         poll_changed_ids.add(existing_post.id)
