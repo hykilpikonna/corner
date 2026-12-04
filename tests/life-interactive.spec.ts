@@ -1593,6 +1593,32 @@ test('renders Web A media spoiler reveal and groups video+photo albums side by s
         },
       ],
     },
+    {
+      id: 9667,
+      date: '2026-12-03T02:17:26Z',
+      text: '<p>Mixed one spoilered image + one unspoilered video</p>',
+      has_media_spoiler: true,
+      images: [
+        {
+          url: '/api/life/media/test/9667_0_display.png',
+          thumb: '/api/life/media/test/9667_0_thumb.png',
+          width: 1054,
+          height: 2048,
+          spoiler: true,
+        },
+      ],
+      files: [
+        {
+          url: '/api/life/media/test/60.mp4',
+          thumb: '/api/life/media/test/60_thumb.png',
+          mime_type: 'video/mp4',
+          media_type: 'video_file',
+          width: 1920,
+          height: 1380,
+          duration: 60,
+        },
+      ],
+    },
   ]
 
   await mockPostsArchive(page, syntheticPosts)
@@ -1629,9 +1655,9 @@ test('renders Web A media spoiler reveal and groups video+photo albums side by s
   const viewer = page.locator('#ImageViewer')
   await expect(viewer).toBeVisible({timeout: 5_000})
   await expect(viewer.locator('.viewer-video-wrap video')).toBeVisible()
-  await expect(viewer.locator('.bottom .index')).toContainText('1')
+  await expect(viewer.locator('.bottom .index')).toContainText('第 3 / 5 张')
   await viewer.locator('.arrows .right').click()
-  await expect(viewer.locator('.bottom .index')).toContainText('2')
+  await expect(viewer.locator('.bottom .index')).toContainText('第 4 / 5 张')
   await expect(viewer.locator('img')).toBeVisible()
   await viewer.locator('.top .close').click()
   await expect(viewer).toHaveCount(0)
@@ -1662,6 +1688,15 @@ test('renders Web A media spoiler reveal and groups video+photo albums side by s
   await expect(videoSpoiler).toBeVisible()
   await videoSpoiler.click()
   await expect(videoSpoiler).toHaveCount(0, {timeout: 2_000})
+
+  // 4. Post #9667 (has_media_spoiler=true, 1 spoilered image + 1 unspoilered video):
+  //    revealing the image must NOT trigger a spoiler on the unspoilered video
+  const partialSpoilerPost = page.locator('#message-9667')
+  await expect(partialSpoilerPost.locator('.tgb-media-spoiler')).toHaveCount(1)
+  await expect(partialSpoilerPost.locator('.tgb-album-video .tgb-media-spoiler')).toHaveCount(0)
+  await partialSpoilerPost.locator('.tgb-media-spoiler').click()
+  await expect(partialSpoilerPost.locator('.tgb-media-spoiler')).toHaveCount(0, {timeout: 2_000})
+  await expect(partialSpoilerPost.locator('.tgb-album-video .tgb-album-play-btn')).toBeVisible()
 
   expect(pageErrors).toEqual([])
 })
