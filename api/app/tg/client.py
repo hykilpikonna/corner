@@ -2520,6 +2520,8 @@ class TelegramService:
             )
             if rel_thumb:
                 payload["thumb"] = rel_thumb
+            if bool(getattr(msg, "has_media_spoiler", False)):
+                payload["spoiler"] = True
             return payload
 
         video = getattr(msg, "video", None)
@@ -2558,6 +2560,8 @@ class TelegramService:
             )
             if rel_thumb:
                 payload["thumb"] = rel_thumb
+            if bool(getattr(msg, "has_media_spoiler", False)):
+                payload["spoiler"] = True
             return payload
 
         video_note = getattr(msg, "video_note", None)

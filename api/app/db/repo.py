@@ -1102,6 +1102,8 @@ def serialize_post(post: Post, *, api_prefix: str = "/api/life") -> dict[str, An
                 item["original_size"] = img.original_size
             if img.original_name:
                 item["original_name"] = img.original_name
+            if img.tg_msg_id is not None:
+                item["tg_msg_id"] = img.tg_msg_id
             serialized_images.append(item)
         if serialized_images:
             out["images"] = serialized_images

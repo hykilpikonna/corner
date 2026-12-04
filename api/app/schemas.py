@@ -19,6 +19,7 @@ class ImageDTO(BaseModel):
     original_url: str | None = None
     original_size: int | None = None
     original_name: str | None = None
+    tg_msg_id: int | None = None
 
 
 class PostReactionDTO(BaseModel):

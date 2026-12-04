@@ -1527,3 +1527,141 @@ test('renders grouped album replies and rich channel media types inside CommentT
 
   expect(pageErrors).toEqual([])
 })
+
+test('renders Web A media spoiler reveal and groups video+photo albums side by side', async ({page}) => {
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(err.message))
+
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2XkAAAAASUVORK5CYII=',
+    'base64',
+  )
+
+  const syntheticPosts: TestPost[] = [
+    {
+      id: 8323,
+      date: '2026-11-01T03:00:00Z',
+      text: '<p>Spoiler video</p>',
+      files: [
+        {
+          url: '/api/life/media/test/8323.mp4',
+          thumb: '/api/life/media/test/8323_thumb.png',
+          mime_type: 'video/mp4',
+          media_type: 'video_file',
+          width: 1280,
+          height: 720,
+          duration: 15,
+          spoiler: true,
+        },
+      ],
+    },
+    {
+      id: 8322,
+      date: '2026-11-01T04:00:00Z',
+      text: '<p>Spoiler photo</p>',
+      images: [
+        {
+          url: '/api/life/media/test/8322.png',
+          thumb: '/api/life/media/test/8322_thumb.png',
+          width: 1280,
+          height: 960,
+          spoiler: true,
+        },
+      ],
+    },
+    {
+      id: 9539,
+      date: '2026-11-01T05:50:24Z',
+      text: '<p>Video + Photo grouped</p>',
+      images: [
+        {
+          url: '/api/life/media/test/9540.png',
+          thumb: '/api/life/media/test/9540_thumb.png',
+          width: 2136,
+          height: 1602,
+        },
+      ],
+      files: [
+        {
+          url: '/api/life/media/test/9539.mp4',
+          thumb: '/api/life/media/test/9539_thumb.png',
+          mime_type: 'video/mp4',
+          media_type: 'video_file',
+          width: 1080,
+          height: 1920,
+          duration: 129.125,
+        },
+      ],
+    },
+  ]
+
+  await mockPostsArchive(page, syntheticPosts)
+  await page.route('**/api/life/media/test/**', async route => {
+    const pathname = new URL(route.request().url()).pathname
+    if (pathname.endsWith('.mp4')) {
+      return route.fulfill({status: 200, contentType: 'video/mp4', body: Buffer.alloc(0)})
+    }
+    return route.fulfill({status: 200, contentType: 'image/png', body: pngBytes})
+  })
+
+  await page.goto('/life')
+
+  // 1. Mixed video + photo post (#9539) is grouped side by side in a single .images album
+  const mixedPost = page.locator('#message-9539')
+  await expect(mixedPost).toBeVisible({timeout: 10_000})
+  const tiles = mixedPost.locator('.images .image_container')
+  await expect(tiles).toHaveCount(2)
+  // First tile is video (tg_msg_id 9539 < 9540), second tile is photo (9540)
+  await expect(tiles.nth(0).locator('.tgb-album-video')).toBeVisible()
+  await expect(tiles.nth(0).locator('.tgb-album-duration')).toHaveText('2:09')
+  await expect(tiles.nth(0).locator('.tgb-album-play-btn')).toBeVisible()
+  await expect(tiles.nth(1).locator('img')).toBeVisible()
+
+  const box0 = await tiles.nth(0).boundingBox()
+  const box1 = await tiles.nth(1).boundingBox()
+  expect(box0).not.toBeNull()
+  expect(box1).not.toBeNull()
+  expect(Math.abs(box0!.y - box1!.y)).toBeLessThan(2)
+  expect(box1!.x).toBeGreaterThan(box0!.x + box0!.width - 2)
+
+  // Clicking the video tile opens #ImageViewer with VideoPlayer, and Right arrow advances to the photo
+  await tiles.nth(0).locator('.tgb-album-video').click()
+  const viewer = page.locator('#ImageViewer')
+  await expect(viewer).toBeVisible({timeout: 5_000})
+  await expect(viewer.locator('.viewer-video-wrap video')).toBeVisible()
+  await expect(viewer.locator('.bottom .index')).toContainText('1')
+  await viewer.locator('.arrows .right').click()
+  await expect(viewer.locator('.bottom .index')).toContainText('2')
+  await expect(viewer.locator('img')).toBeVisible()
+  await viewer.locator('.top .close').click()
+  await expect(viewer).toHaveCount(0)
+
+  // 2. Spoiler photo post (#8322) renders Web A spoiler canvas + particles and reveals on first click
+  const spoilerPhotoPost = page.locator('#message-8322')
+  const photoSpoiler = spoilerPhotoPost.locator('.tgb-media-spoiler')
+  await expect(photoSpoiler).toBeVisible()
+  await expect(photoSpoiler.locator('.tgb-spoiler-canvas')).toBeVisible()
+  await expect(photoSpoiler.locator('.tgb-spoiler-particles')).toBeVisible()
+  await expect(spoilerPhotoPost.locator('.image_container picture')).toHaveCSS('visibility', 'hidden')
+
+  await photoSpoiler.click()
+  // First click reveals the image underneath without opening ImageViewer
+  await expect(viewer).toHaveCount(0)
+  await expect(spoilerPhotoPost.locator('.image_container picture')).toHaveCSS('visibility', 'visible')
+  await expect(photoSpoiler).toHaveCount(0, {timeout: 2_000})
+
+  // Second click now opens ImageViewer
+  await spoilerPhotoPost.locator('.image_container img').click()
+  await expect(viewer).toBeVisible({timeout: 5_000})
+  await viewer.locator('.top .close').click()
+  await expect(viewer).toHaveCount(0)
+
+  // 3. Standalone spoiler video post (#8323) covers VideoPlayer until clicked
+  const spoilerVideoPost = page.locator('#message-8323')
+  const videoSpoiler = spoilerVideoPost.locator('.tgb-media-spoiler')
+  await expect(videoSpoiler).toBeVisible()
+  await videoSpoiler.click()
+  await expect(videoSpoiler).toHaveCount(0, {timeout: 2_000})
+
+  expect(pageErrors).toEqual([])
+})
