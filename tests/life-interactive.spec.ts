@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto'
 import {expect, test} from '@playwright/test'
-import type {APIRequestContext, Page} from '@playwright/test'
+import type {APIRequestContext, Locator, Page} from '@playwright/test'
 
 interface TestPost {
   id: number
@@ -988,6 +988,63 @@ test('hides mobile reaction/reply buttons and supports touch slide-to-reply', as
     })
 
     await expect(firstEntry.locator('.reply-banner')).toContainText('回复 @Aza')
+
+    // Touch reaction picker must appear only after the finger lifts. Opening a full-viewport
+    // backdrop while the hold is still down cancels the browser's own long-press (word
+    // selection, loupe, edit menu on iOS), which is exactly the reported selection bug.
+    const touchPress = async (locator: Locator, pointerId: number, type: 'pointerdown' | 'pointerup') => {
+      await locator.evaluate((el, args) => {
+        const {type, pointerId} = args as {type: string, pointerId: number}
+        const r = el.getBoundingClientRect()
+        el.dispatchEvent(new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          pointerId,
+          pointerType: 'touch',
+          clientX: r.left + Math.min(12, r.width / 2),
+          clientY: r.top + Math.min(10, r.height / 2),
+        }))
+      }, {type, pointerId})
+    }
+    const backdrop = page.locator('.tgb-reaction-backdrop')
+
+    const commentText = bubble.locator('.text-content')
+    await touchPress(commentText, 11, 'pointerdown')
+    await page.waitForTimeout(520)
+    await expect(backdrop).toHaveCount(0)
+    await touchPress(commentText, 11, 'pointerup')
+    await expect(backdrop).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(backdrop).toHaveCount(0)
+
+    // A hold the browser turned into a text selection must leave the picker closed at lift
+    await touchPress(commentText, 12, 'pointerdown')
+    await page.waitForTimeout(520)
+    await commentText.evaluate(el => {
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      const selection = window.getSelection()!
+      selection.removeAllRanges()
+      selection.addRange(range)
+    })
+    await touchPress(commentText, 12, 'pointerup')
+    await expect(backdrop).toHaveCount(0)
+    await page.evaluate(() => window.getSelection()?.removeAllRanges())
+
+    const postText = firstEntry.locator('.post .text')
+    await touchPress(postText, 21, 'pointerdown')
+    await page.waitForTimeout(520)
+    await expect(backdrop).toHaveCount(0)
+    await touchPress(postText, 21, 'pointerup')
+    await expect(backdrop).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(backdrop).toHaveCount(0)
+
+    // A short tap must not arm the picker
+    await touchPress(postText, 22, 'pointerdown')
+    await page.waitForTimeout(120)
+    await touchPress(postText, 22, 'pointerup')
+    await expect(backdrop).toHaveCount(0)
   } finally {
     await context.close()
   }
