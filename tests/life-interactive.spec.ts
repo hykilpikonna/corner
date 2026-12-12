@@ -749,6 +749,62 @@ test('upgrades 20-post preview to full archive and searches archived post #25', 
   expect(consoleErrors).toEqual([])
 })
 
+test('date search matches the displayed day, the day plus time, and unpadded dates', async ({page, request}) => {
+  const pageErrors: string[] = []
+  const consoleErrors: string[] = []
+
+  page.on('pageerror', error => pageErrors.push(error.message))
+  page.on('console', msg => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text())
+  })
+
+  const {fullArchive} = await buildDeterministicArchive(request)
+  await mockPostsArchive(page, fullArchive)
+
+  await page.goto('/life')
+  await expect(page.locator('.tg-blog .post')).toHaveCount(20)
+
+  const searchInput = page.locator('.tg-blog .search input')
+  const renderedIds = (): Promise<string[]> =>
+    page.locator('.tg-blog .post').evaluateAll(els => els.map(el => el.id))
+
+  // Dates render in the viewer's local timezone; assert against the rendered
+  // timestamps rather than the fixture's UTC strings so the test is TZ-independent.
+  const stamped = (await page.locator('.tg-blog .post .date').first().innerText()).trim()
+  const day = stamped.split(' ')[0]!
+
+  // Day-only search keeps every post of that day
+  await searchInput.fill(`date:${day}`)
+  await expect(page.locator('.tg-blog .post').first()).toBeVisible()
+  const dayIds = await renderedIds()
+  expect(dayIds.length).toBeGreaterThan(0)
+  for (const domId of dayIds) {
+    await expect(page.locator(`#${domId} .date`)).toContainText(day)
+  }
+
+  // The exact displayed timestamp narrows the day to a single post. The old parser
+  // split the query at the space, treating "HH:mm" as a text filter and matching nothing.
+  await searchInput.fill(`date:${stamped}`)
+  await expect(page.locator('.tg-blog .post')).toHaveCount(1)
+  await expect(page.locator('.tg-blog .post .date')).toHaveText(stamped)
+  expect(await renderedIds()).toEqual([dayIds[0]])
+
+  // Unpadded day and bare date at the query front both match the same day
+  const [year, month, dayNum] = day.split('-').map(Number) as [number, number, number]
+  await searchInput.fill(`date:${year}-${month}-${dayNum}`)
+  await expect(page.locator('.tg-blog .post')).toHaveCount(dayIds.length)
+
+  await searchInput.fill(day)
+  await expect(page.locator('.tg-blog .post')).toHaveCount(dayIds.length)
+
+  // A date with no posts renders nothing
+  await searchInput.fill('date:1999-01-01')
+  await expect(page.locator('.tg-blog .post')).toHaveCount(0)
+
+  expect(pageErrors).toEqual([])
+  expect(consoleErrors).toEqual([])
+})
+
 test('handles ?shared= for both preview-window and older archived posts cleanly', async ({page, request}) => {
   const pageErrors: string[] = []
   const consoleErrors: string[] = []
