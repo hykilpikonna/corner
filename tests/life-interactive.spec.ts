@@ -651,6 +651,12 @@ test('supports /life Telegram Web A interactive mode (ReactionSelector, external
   await incomingBubble.locator('.bubble-act-btn[title="讨论"]').click()
   await expect(chatZone.locator('.reply-banner')).toContainText('回复 @Aza')
 
+  // Desktop double-click on a bubble still starts a reply (touch double tap is the picker)
+  await chatZone.locator('.cancel-reply-btn').click()
+  await expect(chatZone.locator('.reply-banner')).toHaveCount(0)
+  await incomingBubble.locator('.text-content').dblclick()
+  await expect(chatZone.locator('.reply-banner')).toContainText('回复 @Aza')
+
   // Typing reveals embedded send button; clicking sends with auto-solved ALTCHA PoW
   await textbox.click()
   await textbox.fill('你好呀，这是一条匿名聊天消息！')
@@ -988,6 +994,8 @@ test('hides mobile reaction/reply buttons and supports touch slide-to-reply', as
     })
 
     await expect(firstEntry.locator('.reply-banner')).toContainText('回复 @Aza')
+    await firstEntry.locator('.cancel-reply-btn').click()
+    await expect(firstEntry.locator('.reply-banner')).toHaveCount(0)
 
     // Touch reaction picker must appear only after the finger lifts. Opening a full-viewport
     // backdrop while the hold is still down cancels the browser's own long-press (word
@@ -1044,6 +1052,49 @@ test('hides mobile reaction/reply buttons and supports touch slide-to-reply', as
     await touchPress(postText, 22, 'pointerdown')
     await page.waitForTimeout(120)
     await touchPress(postText, 22, 'pointerup')
+    await expect(backdrop).toHaveCount(0)
+
+    // Two quick taps on a comment open the picker on the second press (iOS reports the lift
+    // of that same gesture as a word selection, which must not swallow the picker)
+    await touchPress(commentText, 31, 'pointerdown')
+    await touchPress(commentText, 31, 'pointerup')
+    await touchPress(commentText, 32, 'pointerdown')
+    await expect(backdrop).toBeVisible()
+    await touchPress(commentText, 32, 'pointerup')
+    await expect(backdrop).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(backdrop).toHaveCount(0)
+
+    // A synthesized dblclick (Chrome fires one for a touch double tap) must not start a reply
+    // on top of the picker, while desktop double-click reply stays intact
+    await touchPress(commentText, 33, 'pointerdown')
+    await touchPress(commentText, 33, 'pointerup')
+    await touchPress(commentText, 34, 'pointerdown')
+    await expect(backdrop).toBeVisible()
+    await commentText.dispatchEvent('dblclick')
+    await expect(firstEntry.locator('.reply-banner')).toHaveCount(0)
+    await expect(backdrop).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(backdrop).toHaveCount(0)
+    await touchPress(commentText, 34, 'pointerup')
+
+    // Two quick taps on a post also open the picker (wait out any older tap first)
+    await page.waitForTimeout(400)
+    await touchPress(postText, 41, 'pointerdown')
+    await touchPress(postText, 41, 'pointerup')
+    await touchPress(postText, 42, 'pointerdown')
+    await expect(backdrop).toBeVisible()
+    await touchPress(postText, 42, 'pointerup')
+    await page.keyboard.press('Escape')
+    await expect(backdrop).toHaveCount(0)
+
+    // A second tap after the double-tap window is a new first tap, not a double tap
+    await touchPress(postText, 43, 'pointerdown')
+    await touchPress(postText, 43, 'pointerup')
+    await page.waitForTimeout(500)
+    await touchPress(postText, 44, 'pointerdown')
+    await expect(backdrop).toHaveCount(0)
+    await touchPress(postText, 44, 'pointerup')
     await expect(backdrop).toHaveCount(0)
   } finally {
     await context.close()
