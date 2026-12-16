@@ -114,6 +114,31 @@ async def _collect_sse_asgi(
     return status_code, resp_headers, "".join(received_chunks)
 
 
+def test_sse_bus_broadcasts_post_deleted_to_filtered_subscribers() -> None:
+    bus = SSEBus(max_history=20)
+
+    # A client only subscribes to the posts it currently renders, but deleted posts must still
+    # purge every cached copy of the archive: both live and on replay.
+    deleted = bus.publish("post.deleted", {"post_id": 777}, post_id=777)
+    unrelated = bus.publish("post.updated", {"post_id": 888, "text": "hi"}, post_id=888)
+
+    sub_id, queue, replayed = bus.subscribe(post_ids={1}, last_event_id=0)
+    assert [ev.id for ev in replayed] == [deleted.id]
+
+    # Live publish after subscription also bypasses the post filter; other events stay filtered
+    live_deleted = bus.publish("post.deleted", {"post_id": 778}, post_id=778)
+    bus.publish("comment.created", {"id": 5, "post_id": 888}, post_id=888)
+    live = queue.get_nowait()
+    assert live.id == live_deleted.id
+    assert live.event == "post.deleted"
+    assert live.data == {"post_id": 778}
+    assert queue.empty()
+    assert unrelated.id < live_deleted.id
+
+    bus.unsubscribe(sub_id)
+    assert bus.subscriber_count == 0
+
+
 @pytest.mark.asyncio
 async def test_sse_http_stream_replay_header_query_live_and_ping(
     test_settings: Settings,

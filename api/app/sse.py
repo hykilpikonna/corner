@@ -18,6 +18,11 @@ def _extract_post_id(data: dict[str, Any]) -> int | None:
     return None
 
 
+# Events that must bypass per-post subscription filtering: clients cache the full archive,
+# so a post created or deleted outside their current visible window still has to reach them.
+_BROADCAST_EVENTS = frozenset({"post.created", "post.deleted"})
+
+
 @dataclass(frozen=True, slots=True)
 class SSEEvent:
     id: int
@@ -76,7 +81,7 @@ class SSEBus:
 
         for sub in list(self._subscribers.values()):
             if (
-                event != "post.created"
+                event not in _BROADCAST_EVENTS
                 and sub.post_ids is not None
                 and effective_post_id is not None
                 and effective_post_id not in sub.post_ids
@@ -109,7 +114,7 @@ class SSEBus:
             if ev.id <= last_event_id:
                 continue
             if (
-                ev.event != "post.created"
+                ev.event not in _BROADCAST_EVENTS
                 and post_ids is not None
                 and ev.post_id is not None
                 and ev.post_id not in post_ids

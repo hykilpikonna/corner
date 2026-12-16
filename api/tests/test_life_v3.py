@@ -15,7 +15,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
 from pyrogram.enums import ParseMode
-from pyrogram.handlers import DeletedMessagesHandler
+from pyrogram.handlers import DeletedMessagesHandler, EditedMessageHandler
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -964,6 +964,131 @@ async def test_comment_media_upload_validation_tg_ingestion_and_html_bridge(
             date=datetime(2026, 11, 19, 11, 3, tzinfo=UTC),
         )
         assert await service.handle_discussion_message(tg_missing_photo) is None
+    finally:
+        app.state.sse_bus.unsubscribe(sub_id)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_discussion_comment_edit_updates_body_and_emits_comment_updated(
+    test_settings: Settings,
+    db_session: AsyncSession,
+) -> None:
+    cfg = test_settings.model_copy(
+        update={
+            "TG_CHANNEL_ID": -1002000002,
+            "TG_DISCUSSION_CHAT_ID": -1003000003,
+        }
+    )
+    ch = await ensure_channel(
+        db_session,
+        channel_id=1,
+        status="active",
+        id_offset=0,
+        tg_chat_id=cfg.TG_CHANNEL_ID,
+        tg_discussion_chat_id=cfg.TG_DISCUSSION_CHAT_ID,
+    )
+    post = await upsert_post(
+        db_session,
+        channel=ch,
+        tg_msg_id=900,
+        canonical_id=900,
+        date=datetime(2026, 11, 19, 10, 0, tzinfo=UTC),
+        text_html="Channel post 900",
+    )
+    post.tg_discussion_root_id = 9000
+    await db_session.commit()
+
+    app, client = await _setup_app_and_client(cfg, db_session)
+    fake_tg = _V3FakeTgClient()
+    engine, factory = create_engine_and_factory(cfg)
+    service = TelegramService(
+        session_factory=factory,
+        settings=cfg,
+        sse_publish=app.state.sse_bus.publish,
+        client=fake_tg,
+        bot_id=999000,
+    )
+    sub_id, sub_q, _ = app.state.sse_bus.subscribe(post_ids={900})
+    disc_chat = SimpleNamespace(id=cfg.TG_DISCUSSION_CHAT_ID)
+    sender = SimpleNamespace(id=5151, first_name="EditFriend", username="editfriend")
+    try:
+        created = await service.handle_discussion_message(
+            SimpleNamespace(
+                id=9301,
+                chat=disc_chat,
+                from_user=sender,
+                reply_to_top_message_id=9000,
+                reply_to_message_id=9000,
+                text="Original comment",
+                date=datetime(2026, 11, 19, 11, 0, tzinfo=UTC),
+            )
+        )
+        assert created is not None
+        assert sub_q.get_nowait().event == "comment.created"
+
+        edited_at = datetime(2026, 11, 19, 12, 5, tzinfo=UTC)
+        edited = await service.handle_discussion_edit(
+            SimpleNamespace(
+                id=9301,
+                chat=disc_chat,
+                from_user=sender,
+                reply_to_top_message_id=9000,
+                reply_to_message_id=9000,
+                text="Edited comment",
+                entities=[SimpleNamespace(type="BOLD", offset=0, length=6)],
+                edit_date=edited_at,
+                date=datetime(2026, 11, 19, 11, 0, tzinfo=UTC),
+            )
+        )
+        assert edited is not None
+        assert edited.id == created.id
+        assert edited.body_text == "Edited comment"
+        assert "<b>Edited</b>" in edited.body_html
+        assert edited.edited_at == edited_at
+
+        ev = sub_q.get_nowait()
+        assert ev.event == "comment.updated"
+        assert ev.data["id"] == created.id
+        assert ev.data["post_id"] == 900
+        assert ev.data["body_text"] == "Edited comment"
+        assert "<b>Edited</b>" in ev.data["body_html"]
+        assert ev.data["edited_at"] == "2026-11-19T12:05:00Z"
+
+        async with client:
+            r_list = await client.get("/api/life/posts/900/comments")
+            assert r_list.status_code == 200
+            comments = r_list.json()["comments"]
+            assert len(comments) == 1
+            assert comments[0]["body_text"] == "Edited comment"
+            assert "<b>Edited</b>" in comments[0]["body_html"]
+            assert comments[0]["edited_at"] == "2026-11-19T12:05:00Z"
+
+        # A deleted comment's edit must not resurrect or update it
+        deleted_ids = await service.handle_discussion_deleted(
+            [SimpleNamespace(id=9301, chat=disc_chat)]
+        )
+        assert deleted_ids == [created.id]
+        assert sub_q.get_nowait().event == "comment.deleted"
+        assert (
+            await service.handle_discussion_edit(
+                SimpleNamespace(
+                    id=9301,
+                    chat=disc_chat,
+                    from_user=sender,
+                    text="Too late",
+                    edit_date=edited_at,
+                    date=datetime(2026, 11, 19, 11, 0, tzinfo=UTC),
+                )
+            )
+            is None
+        )
+        assert sub_q.empty()
+
+        # The bot client registers discussion edits + channel/discussion deletions
+        service._register_handlers()
+        assert any(isinstance(h, EditedMessageHandler) for h in fake_tg.handlers)
+        assert any(isinstance(h, DeletedMessagesHandler) for h in fake_tg.handlers)
     finally:
         app.state.sse_bus.unsubscribe(sub_id)
         await engine.dispose()

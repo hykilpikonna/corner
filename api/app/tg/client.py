@@ -1131,8 +1131,16 @@ class TelegramService:
             async def _on_channel_edit(_client: Any, msg: Any) -> None:
                 await self.handle_channel_edit(msg)
 
+            async def _on_channel_deleted(_client: Any, messages: Any) -> None:
+                await self.handle_channel_deleted(messages)
+
             self.client.add_handler(MessageHandler(_on_channel_msg, channel_filter))
             self.client.add_handler(EditedMessageHandler(_on_channel_edit, channel_filter))
+            # Bot-side fallback when no read-only user_client session is configured (idempotent
+            # with the user_client handler when both receive the deletion update).
+            self.client.add_handler(
+                DeletedMessagesHandler(_on_channel_deleted, channel_filter)
+            )
 
         if self.settings.TG_DISCUSSION_CHAT_ID is not None:
             disc_filter = filters.chat(self.settings.TG_DISCUSSION_CHAT_ID)
@@ -1140,10 +1148,14 @@ class TelegramService:
             async def _on_discussion_msg(_client: Any, msg: Any) -> None:
                 await self.handle_discussion_message(msg)
 
+            async def _on_discussion_edit(_client: Any, msg: Any) -> None:
+                await self.handle_discussion_edit(msg)
+
             async def _on_discussion_deleted(_client: Any, messages: Any) -> None:
                 await self.handle_discussion_deleted(messages)
 
             self.client.add_handler(MessageHandler(_on_discussion_msg, disc_filter))
+            self.client.add_handler(EditedMessageHandler(_on_discussion_edit, disc_filter))
             self.client.add_handler(
                 DeletedMessagesHandler(_on_discussion_deleted, disc_filter)
             )
@@ -2798,6 +2810,102 @@ class TelegramService:
 
     async def _on_discussion_album_flushed(self, msgs: list[Any]) -> None:
         await self._ingest_discussion_messages(msgs)
+
+    async def handle_discussion_edit(self, msg: Any) -> Comment | None:
+        """Apply a Telegram discussion message edit to its Comment row and emit `comment.updated`."""
+        if getattr(msg, "service", None):
+            return None
+        msg_id = int(getattr(msg, "id", 0) or 0)
+        if msg_id <= 0:
+            return None
+
+        from_user = getattr(msg, "from_user", None)
+        if from_user is not None:
+            if bool(getattr(from_user, "is_self", False)):
+                return None
+            if self.bot_id is not None and int(getattr(from_user, "id", 0)) == int(self.bot_id):
+                return None
+
+        disc_chat_id = getattr(getattr(msg, "chat", None), "id", None)
+        async with self.session_factory() as session:
+            channel: Channel | None = None
+            if disc_chat_id is not None:
+                channel = (
+                    await session.execute(
+                        select(Channel).where(Channel.tg_discussion_chat_id == disc_chat_id)
+                    )
+                ).scalar_one_or_none()
+            else:
+                channel = await get_active_channel(session)
+            if channel is None:
+                return None
+            if self._extract_autoforward_channel_msg_id(msg, channel) is not None:
+                return None
+
+            comment = (
+                await session.execute(
+                    select(Comment).where(
+                        Comment.channel_id == channel.id,
+                        Comment.tg_msg_id == msg_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if comment is None:
+                raw_mg_id = getattr(msg, "media_group_id", None)
+                if raw_mg_id is not None:
+                    comment = (
+                        await session.execute(
+                            select(Comment).where(
+                                Comment.channel_id == channel.id,
+                                Comment.tg_media_group_id == str(raw_mg_id),
+                            )
+                        )
+                    ).scalar_one_or_none()
+            if comment is None or comment.deleted_at is not None:
+                return None
+
+            raw_text = getattr(msg, "text", None)
+            is_caption = raw_text is None
+            if is_caption:
+                raw_text = getattr(msg, "caption", None)
+            raw_text_str = str(raw_text) if raw_text is not None else ""
+            entities = (
+                getattr(msg, "caption_entities", None)
+                if is_caption
+                else getattr(msg, "entities", None)
+            )
+            custom_ids: list[str] = []
+            for ent in entities or []:
+                etype = str(getattr(ent, "type", "")).upper().split(".")[-1]
+                cid = getattr(ent, "custom_emoji_id", None)
+                if etype == "CUSTOM_EMOJI" and cid is not None:
+                    custom_ids.append(str(cid).strip())
+            if self.client is not None and custom_ids:
+                await cache_custom_emoji_stickers(
+                    self.client, self.settings.exports_dir, custom_ids
+                )
+
+            body_text = raw_text_str.strip()
+            body_html = ""
+            if body_text:
+                raw_html = _render_entities_to_html(raw_text_str, entities)
+                body_html = sanitize_tg_comment_html(raw_html).strip()
+
+            comment.body_text = body_text
+            comment.body_html = body_html
+            edit_date = getattr(msg, "edit_date", None)
+            comment.edited_at = (
+                _ensure_utc(edit_date) if edit_date is not None else datetime.now(UTC)
+            )
+            linked_user = (
+                await session.get(User, comment.user_id)
+                if comment.user_id is not None
+                else None
+            )
+            await session.commit()
+            comment_dto = self._serialize_tg_comment_dto(comment, linked_user)
+            await self._emit_sse("comment.updated", comment_dto)
+            return comment
 
     async def handle_discussion_message(self, msg: Any) -> Comment | None:
         """Process auto-forwarded channel roots and regular discussion comments with strict loop protection."""
